@@ -13,6 +13,7 @@ local s=getSettings('AITOOLS',true)
 local AIAccess=tonumber(s.AIAccess)
 local PatreonSessionID=s.PatreonSessionID or getCEPatreonSessionID()
 local AIKEY=s.AIKEY
+local OLLAMA_HOST=s.OLLAMA_HOST or 'http://localhost:11434'
 local jsonparser=require 'json'
 local agreedToSendData=s.agreedToSendData or false
 
@@ -104,6 +105,7 @@ end
 local retrieveModelList=nil
 local fillModelList=nil
 local aiRequest=nil
+local aiRequestOllama=nil
 
 
 retrieveModelList=function(combobox)
@@ -168,10 +170,28 @@ retrieveModelList=function(combobox)
           end
         end
       end
-     
+
+    end
+  elseif AIAccess==3 then
+    if combobox==nil then return end
+    local i=getInternet()
+    local result=i.getURL(OLLAMA_HOST..'/api/tags')
+    i.destroy()
+    if result and result~='' then
+      local parsed
+      pcall(function() parsed=jsonparser.decode(result) end)
+      if parsed and parsed.models then
+        for _,m in ipairs(parsed.models) do
+          combobox.items.add(m.name)
+        end
+      else
+        combobox.items.add('llama3.1:8b')
+      end
+    else
+      combobox.items.add('<Ollama not responding>')
     end
   end
-  
+
   if combobox then
     local i=combobox.items.indexOf(s.DefaultModel)
     if i~=-1 then
@@ -185,8 +205,8 @@ end
 getLimits=function()
   --returns the limits of the current patreon member
   local r={}
-  if AIAccess==2 then    
-    r.maxtools=math.huge --infinite  
+  if AIAccess==2 or AIAccess==3 then
+    r.maxtools=math.huge --infinite
     return r
   end
   
@@ -215,6 +235,188 @@ getLimits=function()
 end
 
 
+aiRequestOllama=function(data, message)
+  local function handleError(msg)
+    if data.self and data.self.mOutput then
+      data.self.mOutput.lines.add('*Error: '..msg..'*\n\r')
+    end
+    if data.NotifyWhenDone then
+      data.NotifyWhenDone(data,'Error:'..msg)
+    end
+    return nil,msg
+  end
+
+  if data.Internet==nil then
+    data.Internet=getInternet('CE AITOOLS Ollama')
+  end
+  data.Internet.Header='Content-Type: application/json'
+
+  if data.ollama_messages==nil then
+    data.ollama_messages={}
+    setmetatable(data.ollama_messages,{isArray=true})
+  end
+  table.insert(data.ollama_messages,{role='user',content=message})
+
+  -- Build tools in Ollama/OpenAI format (JSON Schema uses lowercase types)
+  local tools={}
+  for name,tool in pairs(aitools) do
+    if tool.enabled then
+      local props={}
+      for k,v in pairs(tool.parameters.properties) do
+        local p={}
+        for pk,pv in pairs(v) do
+          p[pk]=(pk=='type' and type(pv)=='string') and pv:lower() or pv
+        end
+        props[k]=p
+      end
+      table.insert(tools,{
+        type='function',
+        ['function']={
+          name=name,
+          description=tool.description,
+          parameters={type='object',properties=props,required=tool.parameters.required}
+        }
+      })
+    end
+  end
+
+  local modelname
+  if data.self then
+    modelname=data.self.cbModelSelection.Text
+    s.DefaultModel=modelname
+  else
+    modelname=s.DefaultModel or 'llama3.1:8b'
+  end
+
+  local url=OLLAMA_HOST..'/api/chat'
+  local messages=data.ollama_messages
+
+  local thread=createThread(function(t)
+    data.thread=t
+    t.Name='Ollama AI request'
+    if data.WaitForData then
+      t.freeOnTerminate(false)
+    end
+
+    local textresult=''
+    while true do
+      local request={model=modelname,messages=messages,stream=false}
+      if #tools>0 then
+        request.tools=tools
+        setmetatable(request.tools,{isArray=true})
+      end
+
+      local result=data.Internet.postURL(url,jsonparser.encode(request))
+
+      if result==nil or result=='' then
+        data.Error=true
+        synchronize(function()
+          if data.self and data.self.mOutput then
+            data.self.mOutput.lines.add('*Error: Ollama not responding at '..OLLAMA_HOST..'*\n\r')
+          end
+        end)
+        break
+      end
+
+      local parsed
+      local valid,err=pcall(function()
+        parsed=jsonparser.decode(result)
+      end)
+
+      if not valid or parsed==nil then
+        data.Error=true
+        synchronize(function()
+          if data.self and data.self.mOutput then
+            data.self.mOutput.lines.add('*Parse error: '..tostring(err)..'*\n\r')
+          end
+        end)
+        break
+      end
+
+      if parsed.error then
+        data.Error=true
+        synchronize(function()
+          if data.self and data.self.mOutput then
+            data.self.mOutput.lines.add('*Ollama error: '..tostring(parsed.error)..'*\n\r')
+          end
+        end)
+        break
+      end
+
+      local msg=parsed.message
+      if msg==nil then data.Error=true; break end
+
+      if msg.content and msg.content~='' then
+        textresult=textresult..msg.content
+        synchronize(function()
+          if data.self and data.self.mOutput then
+            data.self.mOutput.lines.text=data.self.mOutput.lines.text..msg.content
+            data.self.mOutput.SelStart=#data.self.mOutput.lines.text
+          end
+        end)
+      end
+
+      -- Store assistant turn (preserve tool_calls array metadata)
+      local assistantMsg={role='assistant',content=msg.content or ''}
+      if msg.tool_calls then
+        setmetatable(msg.tool_calls,{isArray=true})
+        assistantMsg.tool_calls=msg.tool_calls
+      end
+      table.insert(messages,assistantMsg)
+
+      if msg.tool_calls and #msg.tool_calls>0 then
+        for _,tc in ipairs(msg.tool_calls) do
+          local fname=tc['function'].name
+          local args=tc['function'].arguments
+          synchronize(function()
+            if data.self and data.self.mOutput then
+              data.self.mOutput.lines.add(' *Calling: '..fname..'*\n\r')
+            end
+          end)
+          local tool=aitools[fname]
+          local response
+          if tool and tool.functionToCall then
+            response=tool.functionToCall(args)
+          else
+            response={error='Unknown function: '..fname}
+          end
+          table.insert(messages,{role='tool',content=jsonparser.encode(response)})
+        end
+      else
+        break
+      end
+    end
+
+    data.ollama_messages=messages
+    data.result=textresult
+    if data.NotifyWhenDone then
+      synchronize(function()
+        if data.NotifyWhenDone then
+          data.NotifyWhenDone(data,textresult)
+        end
+      end)
+    end
+    if not data.WaitForData then
+      data.thread=nil
+    end
+  end)
+
+  if data.WaitForData then
+    if thread then
+      thread.waitfor()
+      thread.destroy(); thread=nil
+    end
+    if data.Error then
+      return nil,data.result
+    else
+      return data.result
+    end
+  else
+    return nil,'look at the display'
+  end
+end
+
+
 aiRequest=function(data, message)
   local function handleError(message)
     data.self.mOutput.lines.add('*Error:'..message..'*\n\r')
@@ -225,10 +427,14 @@ aiRequest=function(data, message)
     return nil,message
   end
 
-  if not data.WaitForData and not data.NotifyWhenDone and data.FullAnswerOnly then    
+  if not data.WaitForData and not data.NotifyWhenDone and data.FullAnswerOnly then
     return nil,'The current config will result in no data'
   end
-  
+
+  if AIAccess==3 then
+    return aiRequestOllama(data,message)
+  end
+
   _G.lastdata=data
   
   if AIAccess~=2 then --having an AI key implies you accepted their terms
@@ -663,7 +869,10 @@ local function applyAndSaveKey(f)
     if AIKEY~='' then
       s.AIKEY=AIKEY
     end
-
+  elseif f.rbAIAccessOllama.checked then
+    OLLAMA_HOST=f.edtAPIKEY.text
+    if OLLAMA_HOST=='' then OLLAMA_HOST='http://localhost:11434' end
+    s.OLLAMA_HOST=OLLAMA_HOST
   end
 end
 
@@ -813,22 +1022,33 @@ function spawnAIDialog(command, extra) --command and extra are optional
       f.btnObtainKey.visible=true
       s.AIAccess='1'
       AIAccess=1
-    else
+    elseif f.rbAIAccessPrivate.Checked then
+      f.edtAPIKEY.EchoMode=1 --emPassword
       f.edtAPIKEY.TextHint='<Enter API key here>'
       f.edtAPIKEY.Text=AIKEY or ''
       f.edtAPIKEY.visible=true
-      f.btnObtainKey.Caption='Obtain Key'    
+      f.btnObtainKey.Caption='Obtain Key'
       f.btnObtainKey.visible=true
       s.AIAccess='2'
       AIAccess=2
+    else
+      f.edtAPIKEY.EchoMode=0 --emNormal
+      f.edtAPIKEY.TextHint='<Ollama host (default: http://localhost:11434)>'
+      f.edtAPIKEY.Text=OLLAMA_HOST or ''
+      f.edtAPIKEY.visible=true
+      f.btnObtainKey.visible=false
+      s.AIAccess='3'
+      AIAccess=3
     end
   end
   
   if AIAccess then
     if AIAccess==1 then
-      f.rbAIAccessPatreon.Checked=true      
-    elseif AIAccess==2 then            
+      f.rbAIAccessPatreon.Checked=true
+    elseif AIAccess==2 then
       f.rbAIAccessPrivate.Checked=true
+    elseif AIAccess==3 then
+      f.rbAIAccessOllama.Checked=true
     end
   else
     --first time execute
@@ -843,6 +1063,7 @@ function spawnAIDialog(command, extra) --command and extra are optional
   f.rbAIAccessPublic.OnChange=AIAccessChange
   f.rbAIAccessPatreon.OnChange=AIAccessChange
   f.rbAIAccessPrivate.OnChange=AIAccessChange
+  f.rbAIAccessOllama.OnChange=AIAccessChange
   
   AIAccessChange()
   

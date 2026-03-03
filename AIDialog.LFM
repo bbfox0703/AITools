@@ -117,6 +117,22 @@ object frmAIDialog: TCEForm
       ShowHint = True
       TabOrder = 2
     end
+    object rbAIAccessOllama: TRadioButton
+      AnchorSideLeft.Control = rbAIAccessPrivate
+      AnchorSideLeft.Side = asrBottom
+      AnchorSideTop.Control = gbAPIKey
+      Left = 839
+      Height = 29
+      Top = 0
+      Width = 185
+      BorderSpacing.Left = 8
+      Caption = 'Local Ollama (Free)'
+      ParentColor = False
+      ParentFont = False
+      ParentShowHint = False
+      ShowHint = True
+      TabOrder = 5
+    end
   end
   object gbModelSelection: TCEGroupBox
     AnchorSideTop.Control = gbAPIKey
