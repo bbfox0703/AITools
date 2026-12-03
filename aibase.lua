@@ -74,6 +74,41 @@ function registerAITool(name, description, properties, required, functionToCall)
   aitools[name]=t
 end
 
+--Appends streamed text to the output viewer. Must be called from the main thread.
+--Setting Lines.Text drops a trailing line break, so "text\n" followed by "more" would become "textmore".
+--Models that stream newlines as separate chunks (e.g. local Ollama models) then lose every line break,
+--which breaks code blocks, headers and lists. So trailing line breaks are held back until more text arrives.
+--Also held back: an unfinished line starting with a backtick, so that the language tag of a code fence
+--("```cpp") can be removed once the line is complete. The viewer would show that tag as a code line.
+function appendStreamedOutput(data, text, flush)
+  if data.self == nil or data.self.mOutput == nil then return end
+  local pending = (data.pendingOutputNewlines or '') .. (text or '')
+  if pending == '' then return end
+
+  pending = pending:gsub('\n```[%w_%+#%.%-]+(\r?\n)', '\n```%1')
+
+  local body
+  if flush then
+    body = pending:gsub('[\r\n]+$', '')
+    data.pendingOutputNewlines = nil
+  else
+    local holdFrom = pending:match('()\n`[^\n]*$') --unfinished line that may be a code fence
+    if holdFrom then
+      body = pending:sub(1, holdFrom - 1)
+      data.pendingOutputNewlines = pending:sub(holdFrom)
+    else
+      local trailing
+      body, trailing = pending:match('^(.-)([\r\n]*)$')
+      data.pendingOutputNewlines = trailing
+    end
+  end
+
+  if body ~= '' then
+    data.self.mOutput.lines.text = data.self.mOutput.lines.text .. body
+    data.self.mOutput.SelStart = #data.self.mOutput.lines.text
+  end
+end
+
 function find_json_block(text)
     local start_index = nil
     local depth = 0
@@ -756,6 +791,7 @@ end
 
 
 aiRequest=function(data, message)
+  data.pendingOutputNewlines=nil --see appendStreamedOutput
   local function handleError(message)
     if data.self and data.self.mOutput then
       data.self.mOutput.lines.add('*Error:'..message..'*\n\r')
@@ -1054,8 +1090,7 @@ Accept: text/event-stream]]
                         if delta.content and delta.content ~= '' then
                           turnStreamedText = turnStreamedText .. delta.content
                           synchronize(function()
-                            data.self.mOutput.lines.text = data.self.mOutput.lines.text .. delta.content
-                            data.self.mOutput.SelStart = #data.self.mOutput.lines.text
+                            appendStreamedOutput(data, delta.content)
                           end)
                         end
                         if delta.tool_calls then
@@ -1309,8 +1344,7 @@ Accept: text/event-stream]]
                         if delta.type == 'text_delta' and delta.text then
                           turnStreamedText = turnStreamedText .. delta.text
                           synchronize(function()
-                            data.self.mOutput.lines.text = data.self.mOutput.lines.text .. delta.text
-                            data.self.mOutput.SelStart = #data.self.mOutput.lines.text
+                            appendStreamedOutput(data, delta.text)
                           end)
                         elseif delta.type == 'input_json_delta' and delta.partial_json then
                           if turnToolUses[chunk.index] then
@@ -1599,8 +1633,7 @@ Accept: text/event-stream]]
                     for i = 1, #parsed.candidates[1].content.parts do
                       if parsed.candidates[1].content.parts[i] and parsed.candidates[1].content.parts[i].text then
                         synchronize(function()
-                          data.self.mOutput.lines.text = data.self.mOutput.lines.text .. parsed.candidates[1].content.parts[i].text
-                          data.self.mOutput.SelStart = #data.self.mOutput.lines.text
+                          appendStreamedOutput(data, parsed.candidates[1].content.parts[i].text)
                         end)
                       end
                     end
@@ -1727,6 +1760,10 @@ Accept: text/event-stream]]
     end
 
     data.result = textresult
+
+    if data.pendingOutputNewlines and data.pendingOutputNewlines ~= '' then
+      synchronize(function() appendStreamedOutput(data, nil, true) end) --text held back by appendStreamedOutput
+    end
 
     if data.NotifyWhenDone then
       synchronize(function()
@@ -2164,7 +2201,18 @@ function spawnAIDialog(command, extra) --command and extra are optional
   local animator
   local data={}
 
-  local f=createFormFromFile(basepath..'AIDialog.LFM')  
+  local f=createFormFromFile(basepath..'AIDialog.LFM')
+
+  --The input box uses 'DejaVu Sans Mono' at a small size, which most Windows systems don't have,
+  --so it falls back to a tiny font. Done here instead of in the .LFM to keep upstream merges simple.
+  if f.mInput and f.mInput.Font then
+    if getOperatingSystem()==0 and f.mInput.Font.Name=='DejaVu Sans Mono' then
+      f.mInput.Font.Name='Consolas'
+    end
+    if f.mInput.Font.Size < 11 then
+      f.mInput.Font.Size=11
+    end
+  end
 
   -- Menu initialization and session handlers
   if f.MainMenu1 == nil and f.Menu == nil then
@@ -2562,7 +2610,8 @@ function spawnAIDialog(command, extra) --command and extra are optional
 
   
   if command then 
-    f.mOutput.Lines.add('>...')  
+    f.mOutput.Lines.add('>...')
+    f.mOutput.Lines.add('') --end the quote, otherwise the answer becomes part of it
     f.btnSend.enabled=false 
     f.btnSend.cursor=crHourGlass     
     startAnimator()
