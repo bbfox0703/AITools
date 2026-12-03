@@ -10,6 +10,11 @@
 
 local jsonparser = require 'json'
 
+-- The MCP server needs createSocketServer; skip everything on CE builds that do not have it
+if createSocketServer == nil then
+  return nil
+end
+
 -- Global server table
 MCPServer = MCPServer or {}
 MCPServer.version = "1.0.0"
@@ -2250,8 +2255,17 @@ local function initMCPServer()
     local settingTypeBoolean = ctBoolean or 0
     local settingTypeString = ctString or 1
 
-    createSettingsOption('Launch MCP Server', 'Launch MCP Server', settingTypeBoolean, tabName, nil, false, onSettingsChange)
-    createSettingsOption('MCPServerPort', 'MCP Server Port', settingTypeString, tabName, nil, tostring(MCPServer.port or 20000), onSettingsChange)
+    -- On CE 7.7 (public release) passing an OnStateChange callback to createSettingsOption makes CE
+    -- crash (access violation) or hang shortly after startup. There the settings only apply after a restart.
+    local settingsCallback = nil
+    local launchCaption = 'Launch MCP Server (requires restart of CE to apply)'
+    if getCEVersion and getCEVersion() > 7.7 then
+      settingsCallback = onSettingsChange
+      launchCaption = 'Launch MCP Server'
+    end
+
+    createSettingsOption('Launch MCP Server', launchCaption, settingTypeBoolean, tabName, nil, false, settingsCallback)
+    createSettingsOption('MCPServerPort', 'MCP Server Port', settingTypeString, tabName, nil, tostring(MCPServer.port or 20000), settingsCallback)
 
     local shouldLaunch = getSettingsOption('Launch MCP Server', tabName)
     if shouldLaunch == nil then
