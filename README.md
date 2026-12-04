@@ -10,6 +10,17 @@ Place this directory in the `Extensions` folder of Cheat Engine:
 ```
 Overwrite if it already exists.
 
+### Free option: OpenRouter
+
+To try AITools without paying, choose **Private** access and the provider **OpenRouter (Free)**:
+
+1. Create a free account at [openrouter.ai](https://openrouter.ai) and make an API key at [openrouter.ai/keys](https://openrouter.ai/keys). You don't need a credit card.
+2. Paste the key into the API key field. The model list then shows only free models that support tool calling, with the recommended ones at the top.
+
+Limits for free models: 20 requests/minute and 50 requests/day, reset at 00:00 UTC. The limit rises to 1000 requests/day once you have bought $10 of credits. One AITools question can use several requests, because every tool call is a round trip. Free models change often, and some free providers may log prompts.
+
+Choose the provider **OpenRouter** (without "Free") to use any paid model on OpenRouter with the same key.
+
 ---
 
 ## Core Tools (39 Built-in Tools)

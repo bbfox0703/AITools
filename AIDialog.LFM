@@ -45,6 +45,8 @@ object frmAIDialog: TCEForm
         'OpenAI'
         'Anthropic'
         'DeepSeek'
+        'OpenRouter (Free)'
+        'OpenRouter'
         'Local (Ollama)'
         'Local (LM Studio)'
         'Google Gemini'
@@ -153,7 +155,7 @@ object frmAIDialog: TCEForm
       AnchorSideTop.Control = gbAPIKey
       Left = 317
       Height = 23
-      Hint = 'Configure custom LLM provider for callbacks (Anthropic, OpenAI, DeepSeek, Local LLM like Ollama/LM Studio, or Google Gemini)'
+      Hint = 'Configure custom LLM provider for callbacks (Anthropic, OpenAI, DeepSeek, OpenRouter, Local LLM like Ollama/LM Studio, or Google Gemini)'
       Top = 0
       Width = 76
       BorderSpacing.Left = 8

@@ -176,6 +176,32 @@ customProviders = {
     models = {'deepseek-chat', 'deepseek-reasoner'},
     requiresKey = true
   },
+  --OpenRouter: one OpenAI-compatible API in front of hundreds of models. A free account + key is needed.
+  --The model list is fetched live and filtered (see openRouterModelFilter); the static list is only a fallback.
+  ['OpenRouter (Free)'] = {
+    protocol = 'openai',
+    defaultEndpoint = 'https://openrouter.ai/api/v1/chat/completions',
+    defaultModel = 'nvidia/nemotron-3-ultra-550b-a55b:free',
+    modelsEndpoint = 'https://openrouter.ai/api/v1/models',
+    obtainKeyUrl = 'https://openrouter.ai/keys',
+    models = {'nvidia/nemotron-3-ultra-550b-a55b:free', 'google/gemma-4-31b-it:free', 'baidu/ernie-5.5-flash-preview:free', 'particle-ai/particle-1:free'},
+    modelFilter = function(m) return openRouterModelFilter(m, true) end,
+    extraHeaders = 'HTTP-Referer: https://github.com/cheat-engine/AITools\r\nX-Title: Cheat Engine AITools',
+    rateLimitHint = 'OpenRouter free models are limited to 20 requests/minute and 50 requests/day (1000/day after buying $10 of credits). The daily limit resets at 00:00 UTC. Try again later or pick another model.',
+    requiresKey = true
+  },
+  ['OpenRouter'] = {
+    protocol = 'openai',
+    defaultEndpoint = 'https://openrouter.ai/api/v1/chat/completions',
+    defaultModel = 'anthropic/claude-sonnet-5.5',
+    modelsEndpoint = 'https://openrouter.ai/api/v1/models',
+    obtainKeyUrl = 'https://openrouter.ai/keys',
+    models = {'anthropic/claude-sonnet-5.5', 'anthropic/claude-opus-5.5', 'openai/gpt-6.2-sol', 'google/gemini-4-neon'},
+    modelFilter = function(m) return openRouterModelFilter(m, false) end,
+    extraHeaders = 'HTTP-Referer: https://github.com/cheat-engine/AITools\r\nX-Title: Cheat Engine AITools',
+    rateLimitHint = 'OpenRouter rate limit reached or out of credits. Check your balance at https://openrouter.ai/settings/credits',
+    requiresKey = true
+  },
   ['Local (Ollama)'] = {
     protocol = 'openai',
     defaultEndpoint = 'http://localhost:11434/v1/chat/completions',
@@ -211,6 +237,53 @@ customProviders = {
     requiresKey = false
   }
 }
+
+--Models that support tools but are useless for a chat agent: random routers (behaviour changes every call)
+--and constrained decoders that can only emit tool calls, never text
+local openRouterExcludedModels = {
+  ['openrouter/free'] = true,
+  ['openrouter/auto'] = true,
+  ['scaledown/toolcall:free'] = true,
+}
+
+--Decides if an entry of OpenRouter's /models list is shown in the model combobox.
+--AITools is a tool-calling agent, so models without 'tools' support are hidden.
+function openRouterModelFilter(m, freeOnly)
+  local id = m and m.id
+  if type(id) ~= 'string' or openRouterExcludedModels[id] then return false end
+  if id:find(':batch$') then return false end --batch variants are not meant for interactive chat
+
+  local hasTools = false
+  if type(m.supported_parameters) == 'table' then
+    for _, p in ipairs(m.supported_parameters) do
+      if p == 'tools' then hasTools = true break end
+    end
+  end
+  if not hasTools then return false end
+
+  if freeOnly then
+    local p = m.pricing or {}
+    local isFree = id:find(':free$') ~= nil or (tonumber(p.prompt) == 0 and tonumber(p.completion) == 0)
+    if not isFree then return false end
+    --tiny models can't drive the CE tools reliably
+    if id:find('%-1%.%db') or id:find('%-[1-3]b') then return false end
+  end
+  return true
+end
+
+--Adds a provider specific hint to rate limit / quota errors (e.g. OpenRouter's 50 free requests per day)
+function decorateProviderError(providerName, err)
+  local msg = (type(err) == 'table' and (err.message or tostring(err.code))) or tostring(err)
+  local provInfo = customProviders[providerName]
+  if provInfo and provInfo.rateLimitHint and type(err) == 'table' then
+    local code = tonumber(err.code)
+    local lower = (msg or ''):lower()
+    if code == 429 or code == 402 or lower:find('rate limit') or lower:find('quota') or lower:find('credits') then
+      msg = msg .. '\n\r' .. provInfo.rateLimitHint
+    end
+  end
+  return msg
+end
 
 function resolveCustomProtocol(providerName, endpointUrl)
   if providerName and customProviders[providerName] then
@@ -707,14 +780,38 @@ retrieveModelList=function(combobox)
           if resp and resp:trim() ~= '' then
             local data = jsonparser.decode(resp)
             if data and data.data and #data.data > 0 then
-              modelList = {}
+              local provInfo = customProviders[provider]
+              local filter = provInfo and provInfo.modelFilter
+              local ids = {}
+              local byId = {}
               for idx = 1, #data.data do
-                local mId = data.data[idx].id
-                if mId and combobox then
-                  combobox.items.add(mId)
-                  modelList[mId] = data.data[idx]
-                  fetched = true
+                local m = data.data[idx]
+                local mId = m.id
+                if mId and (filter == nil or filter(m)) then
+                  table.insert(ids, mId)
+                  byId[mId] = m
                 end
+              end
+
+              --put the provider's recommended models (in order) at the top of a long list
+              if provInfo and provInfo.models and filter then
+                local ordered, used = {}, {}
+                for _, mId in ipairs(provInfo.models) do
+                  if byId[mId] then table.insert(ordered, mId) used[mId] = true end
+                end
+                for _, mId in ipairs(ids) do
+                  if not used[mId] then table.insert(ordered, mId) end
+                end
+                ids = ordered
+              end
+
+              if #ids > 0 then
+                modelList = {}
+                for _, mId in ipairs(ids) do
+                  if combobox then combobox.items.add(mId) end
+                  modelList[mId] = byId[mId]
+                end
+                fetched = true
               end
             end
           end
@@ -870,6 +967,9 @@ Accept: text/event-stream]]
     if protocol == 'openai' then
       if key and key ~= '' then
         data.Internet.Header = data.Internet.Header .. '\r\nAuthorization: Bearer ' .. key
+      end
+      if provInfo and provInfo.extraHeaders then
+        data.Internet.Header = data.Internet.Header .. '\r\n' .. provInfo.extraHeaders
       end
     elseif protocol == 'anthropic' then
       if key and key ~= '' then
@@ -1080,7 +1180,7 @@ Accept: text/event-stream]]
                   local ok, chunk = pcall(jsonparser.decode, payload)
                   if ok and chunk then
                     if chunk.error then
-                      local errMsg = chunk.error.message or tostring(chunk.error)
+                      local errMsg = decorateProviderError(provider, chunk.error)
                       synchronize(function()
                         data.self.mOutput.lines.add(' *Error:' .. errMsg .. '*\n\r')
                       end)
@@ -1156,8 +1256,19 @@ Accept: text/event-stream]]
           end
           if jsonObj.error then
             data.Error = true
-            textresult = 'Error:' .. (jsonObj.error.message or tostring(jsonObj.error))
+            textresult = 'Error:' .. decorateProviderError(provider, jsonObj.error)
           end
+        elseif isJson and type(jsonObj) == 'table' and jsonObj.error then
+          --plain (non streamed) error body, e.g. HTTP 429 when a rate limit / daily quota is hit
+          data.Error = true
+          local errMsg = decorateProviderError(provider, jsonObj.error)
+          textresult = 'Error:' .. errMsg
+          if data.self then
+            synchronize(function()
+              data.self.mOutput.lines.add(' *Error:' .. errMsg .. '*\n\r')
+            end)
+          end
+          break
         else
           if turnStreamedText ~= '' then
             parsedFinalText = turnStreamedText
